@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp call console</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#15181d; --muted:#667085; --line:#e4e7ec; --go:#16a34a; --stop:#dc2626; --accent:#2563eb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:460px; margin:0 auto; padding:20px 16px 40px; }
+  h1 { font-size:18px; margin:0 0 14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:14px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  label:first-child { margin-top:0; }
+  input[type=text], input[type=password], input[type=tel] { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; background:#fff; }
+  input[type=tel] { font-size:20px; letter-spacing:.5px; }
+  .row { display:flex; gap:10px; align-items:center; }
+  .check { display:flex; gap:6px; align-items:center; font-size:13px; color:var(--muted); margin-top:10px; }
+  button { font:inherit; border:0; border-radius:10px; padding:12px 16px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  #callBtn { background:var(--go); color:#fff; flex:1; font-weight:600; font-size:16px; }
+  #hangBtn { background:var(--stop); color:#fff; flex:1; font-weight:600; font-size:16px; }
+  #muteBtn { background:#eef2f6; color:var(--ink); }
+  #muteBtn.on { background:#fde68a; }
+  .status { display:flex; justify-content:space-between; align-items:baseline; margin:14px 0 10px; }
+  #status { font-weight:600; }
+  #timer { font-variant-numeric:tabular-nums; color:var(--muted); }
+  .meter { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); margin-top:6px; }
+  .meter span { width:76px; }
+  .bar { flex:1; height:8px; background:#eef2f6; border-radius:4px; overflow:hidden; }
+  .bar i { display:block; height:100%; width:0; background:var(--accent); transition:width 80ms linear; }
+  .tip { font-size:13px; color:var(--muted); margin:10px 0 0; }
+  details summary { cursor:pointer; font-size:13px; color:var(--muted); }
+  #log { font:12px/1.4 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; color:#344054; max-height:180px; overflow:auto; margin-top:8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>WhatsApp call console</h1>
+
+  <div class="card">
+    <label for="number">Number to call (country code + number, digits only)</label>
+    <input id="number" type="tel" inputmode="numeric" placeholder="919876543210" autocomplete="off">
+    <div class="status"><span id="status">Ready</span><span id="timer"></span></div>
+    <div class="row">
+      <button id="callBtn">Call</button>
+      <button id="hangBtn" disabled>Hang up</button>
+      <button id="muteBtn" disabled>Mute</button>
+    </div>
+    <div class="meter"><span>Your mic</span><div class="bar"><i id="micBar"></i></div></div>
+    <div class="meter"><span>Their voice</span><div class="bar"><i id="peerBar"></i></div></div>
+    <p class="tip">Use headphones, or they will hear themselves echo back through your speakers.</p>
+  </div>
+
+  <div class="card">
+    <details id="settings">
+      <summary>Connection settings</summary>
+      <label for="server">Evolution GO address</label>
+      <input id="server" type="text" placeholder="https://your-service.up.railway.app" autocomplete="off">
+      <label for="token">Instance token (the instance's apikey, not the global key)</label>
+      <input id="token" type="password" autocomplete="off">
+      <div class="check"><input id="remember" type="checkbox"><label for="remember" style="margin:0">Remember on this device</label></div>
+    </details>
+  </div>
+
+  <div class="card">
+    <details>
+      <summary>Log</summary>
+      <div id="log"></div>
+    </details>
+  </div>
+</main>
+
+<script>
+(() => {
+  const RATE = 16000;          // meowcaller's PCM rate
+  const FRAME = 960;           // 60 ms at 16 kHz, the frame size the call engine encodes
+  const $ = (id) => document.getElementById(id);
+  const els = { number:$('number'), server:$('server'), token:$('token'), remember:$('remember'),
+    call:$('callBtn'), hang:$('hangBtn'), mute:$('muteBtn'), status:$('status'), timer:$('timer'),
+    micBar:$('micBar'), peerBar:$('peerBar'), log:$('log'), settings:$('settings') };
+
+  // ---------- settings ----------
+  const saved = JSON.parse(localStorage.getItem('callConsole') || '{}');
+  const servedHere = location.protocol.startsWith('http') && location.pathname.startsWith('/call/console');
+  els.server.value = saved.server || (servedHere ? location.origin : '');
+  els.token.value = saved.token || '';
+  els.remember.checked = !!saved.token;
+  const qs = new URLSearchParams(location.search);
+  if (qs.get('number')) els.number.value = qs.get('number');
+  if (!els.server.value || !els.token.value) els.settings.open = true;
+  function persist() {
+    if (els.remember.checked) localStorage.setItem('callConsole', JSON.stringify({ server: els.server.value.trim(), token: els.token.value.trim() }));
+    else localStorage.removeItem('callConsole');
+  }
+  [els.server, els.token, els.remember].forEach(e => e.addEventListener('change', persist));
+
+  // ---------- log / ui ----------
+  function log(msg) {
+    const t = new Date().toLocaleTimeString();
+    els.log.textContent = (`${t}  ${msg}\n` + els.log.textContent).slice(0, 6000);
+  }
+  function setStatus(s) { els.status.textContent = s; log(s); }
+  function level(frame) { let s = 0; for (let i = 0; i < frame.length; i++) s += frame[i] * frame[i]; return Math.sqrt(s / frame.length); }
+  function showLevel(bar, rms) { bar.style.width = Math.min(100, Math.round(Math.sqrt(rms) * 220)) + '%'; }
+
+  // ---------- state ----------
+  let ctx = null, micStream = null, micNode = null, sink = null;
+  let ws = null, callId = null, connected = false, muted = false, startedAt = 0, tick = null;
+  let nextPlay = 0, dropped = 0;
+
+  // AudioWorklet: low-pass + resample the mic to 16 kHz and cut it into 960-sample frames.
+  const workletSrc = `
+    class MicFrames extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.ratio = sampleRate / ${RATE};
+        this.a = 1 - Math.exp(-2 * Math.PI * 7000 / sampleRate);
+        this.lp = 0; this.prev = 0; this.t = 0;
+        this.buf = new Float32Array(${FRAME}); this.n = 0;
+      }
+      process(inputs) {
+        const ch = inputs[0] && inputs[0][0];
+        if (!ch) return true;
+        for (let i = 0; i < ch.length; i++) {
+          this.lp += this.a * (ch[i] - this.lp);
+          const cur = this.lp;
+          while (this.t <= 1) {
+            this.buf[this.n++] = this.prev + (cur - this.prev) * this.t;
+            if (this.n === ${FRAME}) { this.port.postMessage(this.buf, [this.buf.buffer]); this.buf = new Float32Array(${FRAME}); this.n = 0; }
+            this.t += this.ratio;
+          }
+          this.t -= 1;
+          this.prev = cur;
+        }
+        return true;
+      }
+    }
+    registerProcessor('mic-frames', MicFrames);`;
+
+  async function startAudio() {
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const url = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
+      await ctx.audioWorklet.addModule(url);
+      sink = ctx.createGain(); sink.gain.value = 0; sink.connect(ctx.destination);
+    }
+    await ctx.resume();
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    const src = ctx.createMediaStreamSource(micStream);
+    micNode = new AudioWorkletNode(ctx, 'mic-frames', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
+    micNode.port.onmessage = (e) => onMicFrame(e.data);
+    src.connect(micNode); micNode.connect(sink);
+    log(`audio ready (device rate ${ctx.sampleRate} Hz)`);
+  }
+
+  function stopAudio() {
+    if (micNode) { micNode.port.onmessage = null; micNode.disconnect(); micNode = null; }
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+    showLevel(els.micBar, 0); showLevel(els.peerBar, 0);
+  }
+
+  // ---------- PCM helpers ----------
+  function floatToB64(frame) {
+    const bytes = new Uint8Array(frame.length * 2);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < frame.length; i++) {
+      const s = Math.max(-1, Math.min(1, frame[i]));
+      view.setInt16(i * 2, s < 0 ? s * 32768 : s * 32767, true);
+    }
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  function b64ToFloat(b64) {
+    const bin = atob(b64);
+    const n = bin.length >> 1;
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8);
+      if (v & 0x8000) v -= 0x10000;
+      out[i] = v / 32768;
+    }
+    return out;
+  }
+
+  // ---------- media both ways ----------
+  function onMicFrame(frame) {
+    showLevel(els.micBar, muted ? 0 : level(frame));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (muted) frame = new Float32Array(FRAME);
+    ws.send(JSON.stringify({ event: 'media', track: 'outbound', payload: floatToB64(frame) }));
+  }
+
+  function playPeer(frame) {
+    showLevel(els.peerBar, level(frame));
+    const now = ctx.currentTime;
+    if (nextPlay < now + 0.02) nextPlay = now + 0.08;              // underrun: small re-buffer
+    if (nextPlay - now > 0.4) { if (++dropped % 25 === 1) log('their audio running late, dropping to catch up'); return; }
+    const buf = ctx.createBuffer(1, frame.length, RATE);
+    buf.copyToChannel(frame, 0);
+    const node = ctx.createBufferSource();
+    node.buffer = buf; node.connect(ctx.destination); node.start(nextPlay);
+    nextPlay += buf.duration;
+  }
+
+  // ---------- call flow ----------
+  function api(path, body) {
+    const server = els.server.value.trim().replace(/\/+$/, '');
+    return fetch(server + path, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: els.token.value.trim() }, body: JSON.stringify(body) })
+      .then(async (r) => { const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || j.message || `HTTP ${r.status}`); return j; });
+  }
+
+  function setInCall(on) {
+    els.call.disabled = on; els.hang.disabled = !on; els.mute.disabled = !on; els.number.disabled = on;
+    if (!on) { els.mute.classList.remove('on'); els.mute.textContent = 'Mute'; muted = false; }
+  }
+
+  async function call() {
+    const number = els.number.value.replace(/\D/g, '');
+    const server = els.server.value.trim().replace(/\/+$/, '');
+    if (!server || !els.token.value.trim()) { els.settings.open = true; setStatus('Add the address and instance token first'); return; }
+    if (number.length < 11) { setStatus('Add the country code, e.g. 91 for India'); return; }
+    persist();
+    setInCall(true); connected = false; dropped = 0; nextPlay = 0;
+    try {
+      setStatus('Starting microphone…');
+      await startAudio();
+      setStatus('Dialing ' + number + '…');
+      const res = await api('/call/dial', { number });
+      callId = res.callId;
+      if (!callId) throw new Error('no call id returned');
+      log('call id ' + callId);
+      openStream(server);
+    } catch (e) {
+      setStatus('Could not call: ' + e.message);
+      endLocal();
+    }
+  }
+
+  function openStream(server) {
+    const url = server.replace(/^http/, 'ws') + '/call/stream/' + encodeURIComponent(callId) + '?apikey=' + encodeURIComponent(els.token.value.trim());
+    ws = new WebSocket(url);
+    ws.onopen = () => log('audio stream open');
+    ws.onmessage = (e) => {
+      let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (m.event === 'start') setStatus('Ringing…');
+      else if (m.event === 'media' && m.track === 'inbound') {
+        if (!connected) { connected = true; startedAt = Date.now(); setStatus('Connected'); tick = setInterval(showTimer, 500); }
+        playPeer(b64ToFloat(m.payload));
+      } else if (m.event === 'stop') { setStatus('Call ended' + (m.reason ? ' (' + m.reason + ')' : '')); }
+    };
+    ws.onerror = () => log('audio stream error');
+    ws.onclose = (e) => {
+      const s = els.status.textContent;
+      if (!s.startsWith('Call ended')) setStatus(connected || s === 'Hanging up…' ? 'Call ended' : 'Not answered or call failed');
+      log(`audio stream closed (${e.code})`);
+      endLocal();
+    };
+  }
+
+  async function hangup() {
+    const id = callId;
+    setStatus('Hanging up…');
+    if (id) await api('/call/hangup', { callId: id }).catch((e) => log('hangup: ' + e.message));
+    if (ws) ws.close();
+    else endLocal();
+  }
+
+  function endLocal() {
+    if (tick) { clearInterval(tick); tick = null; }
+    ws = null; callId = null; connected = false;
+    stopAudio(); setInCall(false);
+  }
+
+  function showTimer() {
+    const s = Math.floor((Date.now() - startedAt) / 1000);
+    els.timer.textContent = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  els.call.onclick = call;
+  els.hang.onclick = hangup;
+  els.mute.onclick = () => { muted = !muted; els.mute.classList.toggle('on', muted); els.mute.textContent = muted ? 'Unmute' : 'Mute'; log(muted ? 'muted' : 'unmuted'); };
+  els.number.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !els.call.disabled) call(); });
+  window.addEventListener('beforeunload', () => { if (ws) ws.close(); });
+})();
+</script>
+</body>
+</html>

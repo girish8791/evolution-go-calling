@@ -74,18 +74,51 @@ func (b *bridge) WriteVideo(accessUnit []byte) error {
 	return b.writeJSON(wsMessage{Event: "video", Track: "inbound", Payload: payload})
 }
 
+// maxQueuedFrames caps how much consumer audio may wait in the queue (3 x 60 ms).
+// Anything older is dropped so the peer never hears the caller seconds late: audio
+// sent while the call was still ringing, or clock drift over a long call, would
+// otherwise sit in the 50-slot queue for the rest of the call.
+const maxQueuedFrames = 3
+
 // ReadFrame implements meowcaller.AudioSource: frames the consumer sent back over the
 // socket, decoded by readLoop and handed here on demand.
+//
+// meowcaller's send loop calls this once per 60 ms tick and must never block on it:
+// the relay only bridges the peer's media after it has seen our first RTP packet, so
+// a ReadFrame that waits for the consumer can stall the call in silence both ways.
+// When no frame is queued it returns a silent frame instead.
 func (b *bridge) ReadFrame() ([]float32, error) {
+	select {
+	case <-b.closed:
+		return nil, io.EOF
+	default:
+	}
+	for len(b.incoming) > maxQueuedFrames {
+		select {
+		case <-b.incoming:
+		default:
+		}
+	}
 	select {
 	case frame, ok := <-b.incoming:
 		if !ok {
 			return nil, io.EOF
 		}
-		return frame, nil
-	case <-b.closed:
-		return nil, io.EOF
+		return fitFrame(frame), nil
+	default:
+		return make([]float32, meowcaller.FrameSamples), nil
 	}
+}
+
+// fitFrame pads or trims a consumer frame to exactly meowcaller.FrameSamples, the
+// size the encoder expects (960 samples, 60 ms at 16 kHz).
+func fitFrame(frame []float32) []float32 {
+	if len(frame) == meowcaller.FrameSamples {
+		return frame
+	}
+	out := make([]float32, meowcaller.FrameSamples)
+	copy(out, frame)
+	return out
 }
 
 // Close satisfies AudioSink/VideoSink/AudioSource's shared Close() error method. Safe

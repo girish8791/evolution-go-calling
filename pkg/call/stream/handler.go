@@ -2,6 +2,7 @@
 package call_stream
 
 import (
+	_ "embed"
 	"net/http"
 
 	call_service "github.com/evolution-foundation/evolution-go/pkg/call/service"
@@ -25,6 +26,19 @@ var upgrader = websocket.Upgrader{
 // middleware chain" reason.
 func RegisterRoutes(r *gin.Engine, callService call_service.CallService, instanceService instance_service.InstanceService) {
 	r.GET("/call/stream/:callId", serveStream(callService, instanceService))
+	r.GET("/call/console", serveConsole)
+}
+
+// consolePage is a single-page browser client for /call/dial + /call/stream: it sends
+// the operator's microphone into the call and plays the peer's audio. It holds no
+// secrets (the operator types the instance token into it), so it is served without auth.
+//
+//go:embed console.html
+var consolePage []byte
+
+func serveConsole(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
+	ctx.Data(http.StatusOK, "text/html; charset=utf-8", consolePage)
 }
 
 func serveStream(callService call_service.CallService, instanceService instance_service.InstanceService) gin.HandlerFunc {
